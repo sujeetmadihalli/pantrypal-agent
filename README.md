@@ -1,14 +1,3 @@
----
-title: PantryPal Multi-Agent Meal Planner
-emoji: "\U0001F373"
-colorFrom: green
-colorTo: yellow
-sdk: gradio
-sdk_version: 5.29.0
-app_file: app.py
-pinned: false
----
-
 # PantryPal: Multi-Agent Recipe & Meal Planner
 
 Gradio deployment of PantryPal (`app_v2`) for MSAI 633 Project 5.
