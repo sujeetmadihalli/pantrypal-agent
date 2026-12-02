@@ -1,4 +1,5 @@
 import asyncio
+import concurrent.futures
 import inspect
 import json
 import os
@@ -28,6 +29,9 @@ if os.environ.get("LANGCHAIN_API_KEY"):
     os.environ.setdefault("LANGCHAIN_PROJECT", "MSAI-633-Project5-Deployed")
     os.environ.setdefault("LANGSMITH_PROJECT", "MSAI-633-Project5-Deployed")
 
+AGENT_MODEL_NAME = "gemini-3.5-flash-lite"
+JUDGE_MODEL_NAME = "gemini-3.1-flash-lite"
+
 
 def extract_text(content) -> str:
     """Normalize Gemini content blocks into a single string."""
@@ -46,22 +50,8 @@ def extract_text(content) -> str:
     return str(content)
 
 
-def init_gemini_model(candidates: list[str]) -> tuple[ChatGoogleGenerativeAI, str]:
-    """Initialize the first available Gemini model from candidates."""
-    last_error = None
-    for name in candidates:
-        try:
-            model = ChatGoogleGenerativeAI(model=name)
-            _ = extract_text(model.invoke("Reply with OK.").content)
-            return model, name
-        except Exception as exc:
-            last_error = exc
-            continue
-    raise RuntimeError(f"Could not initialize any Gemini model from {candidates}: {last_error}")
-
-
-async def ainvoke_with_retry(runnable, payload, config=None, max_retries: int = 5, base_delay: float = 4.0):
-    """Invoke a LangChain/LangGraph runnable with exponential backoff on 429/503 errors."""
+async def ainvoke_with_retry(runnable, payload, config=None, max_retries: int = 2, base_delay: float = 2.0):
+    """Invoke a LangChain/LangGraph runnable with short bounded retries on 429/503 errors."""
     last_err = None
     for attempt in range(max_retries):
         try:
@@ -92,7 +82,7 @@ async def ainvoke_with_retry(runnable, payload, config=None, max_retries: int = 
 
 
 # ------------------------------------------------------------------------------
-# Lightweight Persistent JSON Memory Store (for Free CPU HF Spaces)
+# Lightweight Persistent JSON Memory Store (for HF Spaces)
 # ------------------------------------------------------------------------------
 MEMORY_FILE = Path("/tmp/pantrypal_hf_memories.json")
 CHECKPOINT_DB = "/tmp/pantrypal_hf_checkpoints.sqlite"
@@ -112,7 +102,7 @@ def _save_memory_db(data: dict) -> None:
 
 
 # ------------------------------------------------------------------------------
-# Schemas & Perception
+# Schemas (Single-call PlannerIntake combines perception + memory + plan)
 # ------------------------------------------------------------------------------
 class MealRequestState(BaseModel):
     available_ingredients: List[str] = Field(default_factory=list)
@@ -127,10 +117,6 @@ class MemoryFact(BaseModel):
     content: str
 
 
-class MemoryExtraction(BaseModel):
-    facts: List[MemoryFact] = Field(default_factory=list)
-
-
 class PlanStep(BaseModel):
     step_number: int
     assigned_agent: Literal["recipe_specialist_agent", "culinary_tips_agent", "measurement_converter_agent"]
@@ -140,6 +126,15 @@ class PlanStep(BaseModel):
 class Plan(BaseModel):
     rationale: str
     steps: List[PlanStep] = Field(default_factory=list)
+
+
+class PlannerIntake(BaseModel):
+    perceived_request: MealRequestState
+    new_memories: List[MemoryFact] = Field(
+        default_factory=list,
+        description="Only durable personal allergies, dietary restrictions, food dislikes/preferences, or kitchen items.",
+    )
+    plan: Plan
 
 
 class ReflexionEval(BaseModel):
@@ -172,17 +167,22 @@ class AppState(BaseModel):
 
 
 # ------------------------------------------------------------------------------
-# Culinary Tools
+# Culinary Tools (with strict timeouts so shared HF IPs never hang)
 # ------------------------------------------------------------------------------
+_SEARCH_EXECUTOR = concurrent.futures.ThreadPoolExecutor(max_workers=2)
+
+
 @tool
 def search_recipe_tips(query: str) -> str:
     """Search the web for cooking tips, ingredient substitutions, or dietary adaptations."""
     try:
-        return DuckDuckGoSearchRun().run(query)
+        future = _SEARCH_EXECUTOR.submit(lambda q: DuckDuckGoSearchRun().run(q), query)
+        return future.result(timeout=4.0)
     except Exception as exc:
         return (
-            f"Fallback tip for '{query}': Use olive oil, silken tofu, or nutritional yeast "
-            f"for dairy-free/vegan swaps. ({exc})"
+            f"Quick culinary guidance for '{query}': For dairy-free swaps use nutritional yeast, olive oil, "
+            f"or cashew/oat cream; for gluten-free use tamari or rice noodles; for egg-free bind with flax or tofu. "
+            f"(Web search timed out or unavailable: {type(exc).__name__})"
         )
 
 
@@ -212,7 +212,7 @@ def get_recipe_from_mealdb(query: str) -> str:
     """Fetch a canonical recipe and instructions from TheMealDB by meal name (e.g., 'Arrabiata')."""
     try:
         url = f"https://www.themealdb.com/api/json/v1/1/search.php?s={query}"
-        resp = requests.get(url, timeout=10)
+        resp = requests.get(url, timeout=5.0)
         resp.raise_for_status()
         data = resp.json()
         if data and data.get("meals"):
@@ -234,7 +234,7 @@ def get_recipe_from_mealdb(query: str) -> str:
 
 
 # ------------------------------------------------------------------------------
-# Lazy Multi-Agent Initialization (allows instant Gradio startup on port 7860)
+# Lazy Multi-Agent Initialization (no startup probes, per-loop lock)
 # ------------------------------------------------------------------------------
 try:
     import spaces
@@ -286,20 +286,14 @@ async def get_runtime():
         if not os.environ.get("GOOGLE_API_KEY"):
             raise RuntimeError(
                 "GOOGLE_API_KEY is not set. Add GOOGLE_API_KEY in Hugging Face Space "
-                "Settings -> Variables and secrets (or in your local environment) and restart."
+                "Settings -> Variables and secrets and restart."
             )
 
-        llm, agent_model_name = init_gemini_model(
-            ["gemini-3.5-flash-lite", "gemini-3.1-flash-lite", "gemini-2.5-flash-lite"]
-        )
-        judge_candidates = [
-            m for m in ["gemini-3.1-flash-lite", "gemini-2.5-flash-lite", "gemini-3.5-flash-lite"]
-        ]
-        judge_llm, judge_model_name = init_gemini_model(judge_candidates)
+        # Direct instantiation with bounded timeouts and no blocking startup probes
+        llm = ChatGoogleGenerativeAI(model=AGENT_MODEL_NAME, max_retries=1, timeout=20.0)
+        judge_llm = ChatGoogleGenerativeAI(model=JUDGE_MODEL_NAME, max_retries=1, timeout=20.0)
 
-        structured_perception_model = llm.with_structured_output(MealRequestState)
-        memory_extractor_llm = llm.with_structured_output(MemoryExtraction)
-        structured_planner_llm = llm.with_structured_output(Plan)
+        planner_intake_llm = llm.with_structured_output(PlannerIntake)
         reflexion_eval_llm = judge_llm.with_structured_output(ReflexionEval)
         reflexion_reflector_llm = llm.with_structured_output(SelfReflection)
 
@@ -320,7 +314,7 @@ async def get_runtime():
             tools=[search_recipe_tips],
             system_prompt=(
                 "Provide cooking advice, substitutions, meal ideas, and edge-case guidance "
-                "while respecting all allergies and restrictions."
+                "while respecting all allergies and restrictions. Call `search_recipe_tips` at most once if needed."
             ),
             store=None,
             checkpointer=None,
@@ -339,69 +333,48 @@ async def get_runtime():
             name="measurement_converter_agent",
         )
 
-        planner_system_prompt = (
-            "Decompose the culinary request into 1 to 3 ordered steps assigned ONLY to: "
-            "`recipe_specialist_agent`, `measurement_converter_agent`, or `culinary_tips_agent`. "
-            "Respect all stored user memories and dietary restrictions."
-        )
-        planner_agent = create_agent(
-            model=llm,
-            tools=[],
-            system_prompt=planner_system_prompt,
-            response_format=Plan,
-            name="planner_agent",
-        )
-
-        async def perceive_text_async(raw_text: str) -> MealRequestState:
-            raw = await ainvoke_with_retry(structured_perception_model, raw_text)
-            raw.available_ingredients = [x.strip().lower() for x in raw.available_ingredients if x.strip()]
-            raw.dietary_restrictions = [x.strip().lower() for x in raw.dietary_restrictions if x.strip()]
-            if raw.desired_meal_type:
-                raw.desired_meal_type = raw.desired_meal_type.strip().lower()
-            return raw
-
-        async def extract_and_save_memories(user_goal: str, user_id: str) -> list[str]:
-            prompt = (
-                "Extract ONLY durable personal dietary facts, allergies, food dislikes/preferences, "
-                "or kitchen profile items from the user's message below. Return an empty list if none are present.\n\n"
-                f"User message: {user_goal}"
+        async def planner_node(state: AppState) -> dict:
+            existing_memories = retrieve_user_memories(state.user_id)
+            intake_prompt = (
+                "You are PantryPal's Planner. In one structured response:\n"
+                "1. Extract `perceived_request` (available_ingredients, dietary_restrictions, desired_meal_type, unclear_fields).\n"
+                "2. Extract `new_memories`: ONLY durable personal allergies, dietary restrictions, dislikes/preferences, "
+                "or kitchen tools stated by the user (empty list if none).\n"
+                "3. Create `plan`: 1 to 3 ordered steps assigned ONLY to `recipe_specialist_agent`, "
+                "`measurement_converter_agent`, or `culinary_tips_agent`. Respect all existing and new memories.\n\n"
+                f"Existing Stored User Memories:\n{existing_memories}\n\n"
+                f"User Goal: {state.goal}"
             )
-            try:
-                extracted = await ainvoke_with_retry(memory_extractor_llm, prompt)
-            except Exception:
-                return []
+            intake = await ainvoke_with_retry(planner_intake_llm, intake_prompt)
+
+            perceived = intake.perceived_request
+            perceived.available_ingredients = [x.strip().lower() for x in perceived.available_ingredients if x.strip()]
+            perceived.dietary_restrictions = [x.strip().lower() for x in perceived.dietary_restrictions if x.strip()]
+            if perceived.desired_meal_type:
+                perceived.desired_meal_type = perceived.desired_meal_type.strip().lower()
 
             saved_notes = []
-            if extracted and extracted.facts:
+            if intake.new_memories:
                 db = _load_memory_db()
-                user_mem = db.setdefault(user_id, {})
-                for fact in extracted.facts:
+                user_mem = db.setdefault(state.user_id, {})
+                for fact in intake.new_memories:
                     clean_key = re.sub(r"[^a-z0-9_]+", "_", fact.key.strip().lower()).strip("_") or "user_fact"
                     user_mem[f"{fact.category}:{clean_key}"] = fact.content.strip()
                     saved_notes.append(f"[{fact.category}:{clean_key}] {fact.content.strip()}")
                 _save_memory_db(db)
-            return saved_notes
 
-        async def planner_node(state: AppState) -> dict:
-            perceived = state.perceived_request or await perceive_text_async(state.goal)
-            saved_notes = await extract_and_save_memories(state.goal, user_id=state.user_id)
             memories_ctx = retrieve_user_memories(state.user_id)
-            planner_input = (
-                f"User Goal: {state.goal}\n"
-                f"Perceived MealRequestState: {perceived.model_dump_json()}\n"
-                f"Newly Saved Memories: {saved_notes if saved_notes else 'None'}\n"
-                f"Stored User Memories Context:\n{memories_ctx}"
-            )
-            try:
-                res = await ainvoke_with_retry(planner_agent, {"messages": [HumanMessage(content=planner_input)]})
-                plan = res.get("structured_response")
-                if not isinstance(plan, Plan) or not plan.steps:
-                    plan = await ainvoke_with_retry(
-                        structured_planner_llm, f"{planner_system_prompt}\n\n{planner_input}"
-                    )
-            except Exception:
-                plan = await ainvoke_with_retry(
-                    structured_planner_llm, f"{planner_system_prompt}\n\n{planner_input}"
+            plan = intake.plan
+            if not plan.steps:
+                plan = Plan(
+                    rationale="Fallback 1-step culinary advice plan.",
+                    steps=[
+                        PlanStep(
+                            step_number=1,
+                            assigned_agent="culinary_tips_agent",
+                            task_description=state.goal,
+                        )
+                    ],
                 )
 
             return {
@@ -554,8 +527,8 @@ async def get_runtime():
         _runtime_bundle = {
             "app": compiled_app,
             "sqlite_conn": sqlite_conn,
-            "agent_model": agent_model_name,
-            "judge_model": judge_model_name,
+            "agent_model": AGENT_MODEL_NAME,
+            "judge_model": JUDGE_MODEL_NAME,
         }
         return _runtime_bundle
 
@@ -575,10 +548,13 @@ async def respond(message: str, history: list, user_id_input: str):
     uid = (user_id_input or "guest_user").strip()
     try:
         runtime = await get_runtime()
-        res = await ainvoke_with_retry(
-            runtime["app"],
-            {"goal": clean_msg, "user_id": uid},
-            config={"configurable": {"thread_id": f"hf_{uid}"}},
+        res = await asyncio.wait_for(
+            ainvoke_with_retry(
+                runtime["app"],
+                {"goal": clean_msg, "user_id": uid},
+                config={"configurable": {"thread_id": f"hf_{uid}"}},
+            ),
+            timeout=45.0,
         )
         reply = res.get("final_output", "No output produced.")
         lines = [f"Models: Agent={runtime['agent_model']} | Reflexion Judge={runtime['judge_model']}"]
@@ -591,6 +567,12 @@ async def respond(message: str, history: list, user_id_input: str):
         if res.get("reflexion_history"):
             lines.append("\nReflexion Log:\n" + "\n".join(res["reflexion_history"]))
         trace_info = "\n".join(lines)
+    except asyncio.TimeoutError:
+        reply = (
+            "The request timed out after 45 seconds. Check that GOOGLE_API_KEY in Space Secrets "
+            "is valid and has available Gemini API quota, then try again."
+        )
+        trace_info = "Timed out waiting on external Gemini/web call."
     except Exception as exc:
         reply = f"Error: {exc}"
         trace_info = str(exc)
