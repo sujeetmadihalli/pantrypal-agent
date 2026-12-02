@@ -236,8 +236,14 @@ def get_recipe_from_mealdb(query: str) -> str:
 # ------------------------------------------------------------------------------
 # Lazy Multi-Agent Initialization (allows instant Gradio startup on port 7860)
 # ------------------------------------------------------------------------------
+try:
+    import spaces
+except ImportError:
+    spaces = None
+
 _runtime_bundle = None
-_app_lock = asyncio.Lock()
+_app_lock = None
+_app_lock_loop = None
 
 MAX_REFLEXION_RETRIES = 1
 
@@ -268,7 +274,11 @@ def route_reflexion(state: AppState):
 
 async def get_runtime():
     """Lazily initialize Gemini models, agents, SQLite checkpointer, and compiled LangGraph app."""
-    global _runtime_bundle
+    global _runtime_bundle, _app_lock, _app_lock_loop
+    running_loop = asyncio.get_running_loop()
+    if _app_lock is None or _app_lock_loop is not running_loop:
+        _app_lock = asyncio.Lock()
+        _app_lock_loop = running_loop
     async with _app_lock:
         if _runtime_bundle is not None:
             return _runtime_bundle
@@ -628,6 +638,11 @@ with gr.Blocks(title="PantryPal - Multi-Agent Meal Planner") as demo:
     send_btn.click(respond, [msg_box, chatbot, user_box], [chatbot, trace_box]).then(lambda: "", None, msg_box)
     msg_box.submit(respond, [msg_box, chatbot, user_box], [chatbot, trace_box]).then(lambda: "", None, msg_box)
     clear_btn.click(lambda: ([], ""), None, [chatbot, trace_box])
+
+if spaces is not None:
+    @spaces.GPU(duration=1)
+    def _zerogpu_healthcheck():
+        return "ok"
 
 if __name__ == "__main__":
     demo.launch(server_name="0.0.0.0", server_port=int(os.environ.get("PORT", 7860)))
